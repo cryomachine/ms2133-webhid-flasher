@@ -285,7 +285,29 @@ async function readyForRead(device: BrowserHidDevice, context: ProtocolContext):
   if (probe[1] !== 0xfd || probe[2] !== 0) throw new Error("工厂更新接口未返回FD FD 00，读取已停止。");
 }
 async function flashCapacity(device: BrowserHidDevice): Promise<number> {
-  const data = await query(device, "extended", header(0xf4));
+  try {
+    await send(device, "extended", header(0xf4));
+  } catch (error) {
+    if (error instanceof PendingHidOperationError) throw error;
+    // ROI 0.10 fills the JEDEC reply before checking its Flash allowlist and
+    // protection bits. A rejected SET can therefore still leave useful F4
+    // bytes for GET. This is diagnostic only: never turn a rejected SET into
+    // a successful session, retry it, or fall back to erase/register writes.
+    let detail = "拒绝后的芯片型号响应不可用";
+    try {
+      const reply = normalizeFeatureReply(await io(device, () => device.receiveFeatureReport(REPORT_ID)), 0xf4);
+      const jedec = Array.from(reply.slice(1, 4), b => b.toString(16).padStart(2, "0").toUpperCase()).join(" ");
+      detail = `拒绝后的响应为JEDEC ${jedec}（仅供诊断）`;
+      if (reply[1] === 0x5e && reply[2] === 0x60 && [0x12, 0x13].includes(reply[3]))
+        detail += "；型号在ROI 0.10支持列表中，但保护状态、维护状态或USB传输仍未确认";
+      else detail += "；不在ROI 0.10固件内置的5E 60 12 / 5E 60 13支持列表中";
+    } catch (diagnosticError) {
+      if (diagnosticError instanceof PendingHidOperationError) throw diagnosticError;
+      detail += `：${errorText(diagnosticError)}`;
+    }
+    throw new Error(`Flash型号查询F4失败；${detail}。ROI 0.10会在型号或保护检查不通过时拒绝F4，USB传输故障也可能产生相同报错。未执行擦写，未切换其他写入协议。${errorText(error)}`);
+  }
+  const data = normalizeFeatureReply(await io(device, () => device.receiveFeatureReport(REPORT_ID)), 0xf4);
   if (data[1] !== 0x5e || data[2] !== 0x60 || ![0x12, 0x13].includes(data[3]))
     throw new Error(`未确认此Flash容量：JEDEC ${Array.from(data.slice(1, 4), b => b.toString(16).padStart(2, "0")).join(" ")}。未执行擦写。`);
   return 2 ** data[3];
