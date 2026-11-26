@@ -125,6 +125,26 @@ test('Windows USB3 Video may return a padded 4097-byte Feature report',async()=>
   const info=await webHidDriver.probe(d);assert.equal(info.canReadFlash,true);assert.equal(info.canWriteFlash,true);
   assert.deepEqual(await webHidDriver.backup(d,context(d)),d.memory);d.restored();
 });
+
+test('Windows USB2 Video flattened interface probes and flashes with checked readback',async()=>{
+  const d=new StockDevice({windowsFlat:true});d.productName='USB2 Video';
+  const before=d.memory.slice(),c=context(d),b=candidate();
+  assert.equal((await webHidDriver.probe(d)).canWriteFlash,true);
+  assert.deepEqual([...d.opcodes.keys()],[0xb5,0xc5]);
+  assert.deepEqual(await webHidDriver.flash(d,b,c),{verified:true});
+  assert.deepEqual(d.memory.subarray(0,b.length),b);
+  assert.deepEqual(d.memory.subarray(b.length),before.subarray(b.length));d.restored();
+});
+
+test('Windows USB2 Video accepts canonical padded replies but rejects inconsistent echoes',async()=>{
+  const d=new StockDevice({paddedChunks:4097});d.productName='USB2 Video';
+  assert.equal((await webHidDriver.probe(d)).canReadFlash,true);
+  assert.deepEqual(await webHidDriver.backup(d,context(d)),d.memory);d.restored();
+  const bad=new StockDevice({windowsFlat:true,inconsistentEnvelope:true});bad.productName='USB2 Video';
+  assert.equal((await webHidDriver.probe(bad)).canWriteFlash,false);
+  await assert.rejects(webHidDriver.flash(bad,candidate(),context(bad)),/未通过/);
+  assert.equal(bad.erased.length,0);assert.equal(bad.programmed.length,0);
+});
 test('stock full backup uses correct F7 raw chunks twice and restores every saved SPI register',async()=>{
   const d=new StockDevice();const before=d.memory.slice();await webHidDriver.probe(d);const b=await webHidDriver.backup(d,context(d));assert.deepEqual(b,before);assert.equal(d.pages,2048);d.restored();assert.equal(d.erased.length,0);assert.equal(d.programmed.length,0);
 });

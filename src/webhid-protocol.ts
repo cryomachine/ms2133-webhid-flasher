@@ -93,7 +93,15 @@ async function send(device: BrowserHidDevice, mode: ReportMode, command: Uint8Ar
       data = padded;
     }
   }
-  await io(device, () => device.sendFeatureReport(REPORT_ID, data.buffer as ArrayBuffer));
+  try {
+    await io(device, () => device.sendFeatureReport(REPORT_ID, data.buffer as ArrayBuffer));
+  } catch (error) {
+    // Keep timeout identity: callers must not issue more USB operations while
+    // the OS request may still be pending.
+    if (error instanceof PendingHidOperationError) throw error;
+    const commandBytes = Array.from(command.slice(0, 2), byte => byte.toString(16).padStart(2, "0").toUpperCase()).join(" ");
+    throw new Error(`HID SET失败：命令${commandBytes}，Report ID ${REPORT_ID}，数据${data.length}字节；${errorText(error)}`);
+  }
 }
 export function normalizeFeatureReply(view: DataView, opcode: number, minimum = 8): Uint8Array {
   const raw = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
@@ -139,7 +147,7 @@ function windowsFlatStockShape(device: BrowserHidDevice, sizes: Map<number, numb
   // command protocol. U3 Upgrade uses the same register path (upstream
   // 9fc97b2) with PID 0001 and a different product string. Both still require
   // the B5/C5 echo probe below; the product name never grants write access.
-  return (device.productId === ROM_PRODUCT_ID || /^USB3 Video/i.test(device.productName || "")) &&
+  return (device.productId === ROM_PRODUCT_ID || /^USB[23] Video/i.test(device.productName || "")) &&
     sizes.get(1) === 4095;
 }
 function legacyShape(device: BrowserHidDevice, sizes = featureSizes(device.collections)): "canonical" | "windows-flat" | null {
@@ -221,7 +229,7 @@ async function probeDevice(device: BrowserHidDevice): Promise<Partial<DeviceInfo
           const readCapable = mode === "extended";
           probes.set(device, { mode, readCapable });
           const detail = readCapable
-            ? `长报文能力与被动状态查询通过；${state.active ? "当前维护会话已开启，备份前将先清理并重新进入" : "备份时将暂停视频并进入维护会话"}。写入前仍将验证容器、完整备份并等待备份保存确认。`
+            ? `长报文与被动状态查询通过；${state.active ? "操作前将清理已有维护会话" : "维护会话尚未验证"}。开始操作时仍需确认暂停视频、维护就绪及Flash型号；实际读取和备份流程取决于所选任务。`
             : "短报文可通信；长报文Flash读取能力未确认，备份和擦写均未开放。";
           return { ...base, firmwareType: "roi", featureReportLength: size ? size + 1 : null, status: state.active ? "update" : "reachable", detail, canReadFlash: readCapable, canWriteFlash: readCapable };
         } catch (error) {
@@ -255,8 +263,14 @@ async function readyForRead(device: BrowserHidDevice, context: ProtocolContext):
     await exitMaintenance(device);
   }
   cancelled(context);
-  context.log("发送52 05暂停视频以读取备份。");
-  await send(device, "extended", header(0x52, 5));
+  update(context, "暂停视频", 1, "请求ROI固件暂停视频并准备Flash维护会话");
+  context.log("发送52 05暂停视频并准备Flash维护会话；尚未读取或擦写Flash。");
+  try {
+    await send(device, "extended", header(0x52, 5));
+  } catch (error) {
+    if (error instanceof PendingHidOperationError) throw error;
+    throw new Error(`ROI暂停视频命令52 05发送失败，未进入Flash擦写。请先关闭占用采集卡的预览或采集软件；若仍失败，需要核对当前ROI固件的维护协议。${errorText(error)}`);
+  }
   const deadline = Date.now() + 1000;
   let ready = false;
   do {
@@ -326,7 +340,7 @@ function validLegacyResponseLength(device: BrowserHidDevice, length: number, inc
     return length === (includesReportId ? 4096 : 4095);
   if (!stockShape(sizes)) return false;
   const idInclusiveLarge = sizes.get(2) === 64 && sizes.get(3) === 4096;
-  const windowsUsbVideo = device.productId === ROM_PRODUCT_ID || /^USB3 Video/i.test(device.productName || "");
+  const windowsUsbVideo = device.productId === ROM_PRODUCT_ID || /^USB[23] Video/i.test(device.productName || "");
   return length === (includesReportId
     ? idInclusiveLarge || windowsUsbVideo ? 4097 : 4096
     : idInclusiveLarge ? 4096 : 4095);

@@ -15,7 +15,7 @@ class StateMachineDevice {
     assert.equal(id,1);this.last=new Uint8Array(buffer);this.calls.push(Array.from(this.last.slice(0,8)));
     const [op,sub]=this.last;if(op!==0x52)return;
     this.result=0;
-    if(sub===5){this.pauseRequests++;if(!this.active)this.paused=true;if(this.options.foreignActive)this.active=true;}
+    if(sub===5){this.pauseRequests++;if(this.options.pauseSetReject)throw new Error('Failed to write the feature report.');if(!this.active)this.paused=true;if(this.options.foreignActive)this.active=true;}
     else if(sub===6){
       if(this.active||!this.paused||this.options.notReady)this.result=1;
       else this.active=true;
@@ -53,6 +53,15 @@ test('idle backup pauses before acquiring; cleanup07 then00 stays inactive',asyn
   await assert.rejects(webHidDriver.backup(d,context(d)),/已取消读取/);
   assert.deepEqual(controls(d),[0,0,0,5,6,7,0]);
   assert.equal(d.pauseRequests,1);assert.equal(d.reads,1);assert.equal(d.active,false);
+});
+
+test('ROI pause SET rejection identifies command and stops before any Flash access',async()=>{
+  const d=new StateMachineDevice({pauseSetReject:true});
+  assert.equal((await webHidDriver.probe(d)).canWriteFlash,true);
+  await assert.rejects(webHidDriver.backup(d,context(d)),/ROI暂停视频命令52 05发送失败.*Report ID 1，数据264字节.*Failed to write/);
+  assert.equal(d.pauseRequests,1);assert.equal(d.reads,0);
+  assert.deepEqual(controls(d),[0,0,0,5,7,0]);
+  assert.ok(d.calls.every(c=>c[0]===0x52));
 });
 test('stale active session is exited and passively confirmed before05',async()=>{
   const d=new StateMachineDevice({active:true});await webHidDriver.probe(d);
